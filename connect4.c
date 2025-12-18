@@ -6,9 +6,11 @@
 #include <pthread.h>
 
 #define TABLE_SIZE 100003
-#define MAX_DEPTH 14
+#define MAX_DEPTH 9
+#define INF 100000000
+
 typedef struct {
-    char key[43];
+    char key[44];   // 42 board chars + 1 turn marker + '\0'
     int value;
     int depth;
 } TTEntry;
@@ -16,13 +18,17 @@ typedef struct {
 static TTEntry transpositionTable[TABLE_SIZE];
 static pthread_rwlock_t tt_lock = PTHREAD_RWLOCK_INITIALIZER;
 
+/* Root depth marker: used to disable TT lookup at root to avoid poisoned choices */
+static int ROOT_DEPTH = -1;
+
 typedef struct {
     int arr[6][7];
     int col;
     int botPlayer;
     int score;
-    int depth;       // search depth for this task
+    int depth;       // remaining depth AFTER root move
 } ThreadTask;
+
 
 int hashKey(const char *key) {
     unsigned long hash = 5381;
@@ -32,13 +38,37 @@ int hashKey(const char *key) {
     return (int)(hash % TABLE_SIZE);
 }
 
-void boardToString(int arr[6][7], char *key) {
+void boardToStringTurn(int arr[6][7], int maximizingPlayer, char *key) {
     int k = 0;
     for (int i = 0; i < 6; i++)
         for (int j = 0; j < 7; j++)
             key[k++] = '0' + arr[i][j];
-    key[42] = '\0';
+    key[k++] = maximizingPlayer ? 'M' : 'm'; // side-to-move marker
+    key[k] = '\0';
 }
+
+bool tt_lookup(const char *boardKey, int depth, int *out_value) {
+    int idx = hashKey(boardKey);
+    bool found = false;
+    pthread_rwlock_rdlock(&tt_lock);
+    if (strcmp(transpositionTable[idx].key, boardKey) == 0 &&
+        transpositionTable[idx].depth >= depth) {
+        *out_value = transpositionTable[idx].value;
+        found = true;
+    }
+    pthread_rwlock_unlock(&tt_lock);
+    return found;
+}
+
+void tt_store(const char *boardKey, int depth, int value) {
+    int idx = hashKey(boardKey);
+    pthread_rwlock_wrlock(&tt_lock);
+    strcpy(transpositionTable[idx].key, boardKey);
+    transpositionTable[idx].value = value;
+    transpositionTable[idx].depth = depth;
+    pthread_rwlock_unlock(&tt_lock);
+}
+
 
 int getColumnInput() {
     int col;
@@ -64,7 +94,7 @@ void createboard(int arr[6][7]) {
         }
         printf("\n");
     }
-    printf("1 2 3 4 5 6 7\n");
+    printf("1 2 3 4 5 6 7\n\n");
 }
 
 int changefunction(int arr[6][7], int col, int player) {
@@ -84,14 +114,28 @@ bool checkwin(int arr[6][7], int row, int col) {
         int dr = direction[d][0];
         int dc = direction[d][1];
         int count = 1;
+
         int r = row + dr, c = col + dc;
-        while (r >= 0 && r < 6 && c >= 0 && c < 7 && arr[r][c] == player) { count++; r+=dr; c+=dc; }
+        while (r >= 0 && r < 6 && c >= 0 && c < 7 && arr[r][c] == player) {
+            count++; r+=dr; c+=dc;
+        }
         r = row - dr; c = col - dc;
-        while (r >= 0 && r < 6 && c >= 0 && c < 7 && arr[r][c] == player) { count++; r-=dr; c-=dc; }
+        while (r >= 0 && r < 6 && c >= 0 && c < 7 && arr[r][c] == player) {
+            count++; r-=dr; c-=dc;
+        }
         if (count >= 4) return true;
     }
     return false;
 }
+
+int countPieces(int arr[6][7]) {
+    int cnt = 0;
+    for (int i=0;i<6;i++)
+        for (int j=0;j<7;j++)
+            if (arr[i][j] != 0) cnt++;
+    return cnt;
+}
+
 
 int botmove_easy(int arr[6][7]) {
     int col;
@@ -102,9 +146,11 @@ int botmove_easy(int arr[6][7]) {
 int botmove_medium(int arr[6][7], int botPlayer, int humanPlayer) {
     static bool firstMove = true;
     int col, row;
+
     if (firstMove && arr[0][3] == 0) { firstMove = false; return 3; }
     firstMove = false;
 
+    // block immediate human win
     for (col = 0; col < 7; col++) {
         if (arr[0][col] == 0) {
             row = changefunction(arr, col, humanPlayer);
@@ -113,10 +159,12 @@ int botmove_medium(int arr[6][7], int botPlayer, int humanPlayer) {
         }
     }
 
+    // try to build 3
     for (col = 0; col < 7; col++) {
         if (arr[0][col] == 0) {
             row = changefunction(arr, col, botPlayer);
             if (row == -1) continue;
+
             int direction[4][2] = {{0,1},{1,0},{1,1},{1,-1}};
             int maxCount = 1;
             for (int d = 0; d < 4; d++) {
@@ -127,6 +175,7 @@ int botmove_medium(int arr[6][7], int botPlayer, int humanPlayer) {
                 while (r>=0 && r<6 && c>=0 && c<7 && arr[r][c]==botPlayer){ count++; r-=dr; c-=dc; }
                 if (count>maxCount) maxCount=count;
             }
+
             arr[row][col] = 0;
             if (maxCount>=3) return col;
         }
@@ -139,10 +188,14 @@ int botmove_medium(int arr[6][7], int botPlayer, int humanPlayer) {
     return col;
 }
 
+
 int evaluate_position(int arr[6][7], int player) {
-    int score=0, centerCount=0;
+    int score = 0, centerCount = 0;
     for(int i=0;i<6;i++) if(arr[i][3]==player) centerCount++;
-    score+=centerCount*4;
+
+    // Stronger center weight: makes early game prefer column 4 reliably
+    score += centerCount * 10;
+
     int direction[4][2] = {{0,1},{1,0},{1,1},{1,-1}};
     for(int r=0;r<6;r++) for(int c=0;c<7;c++) for(int d=0;d<4;d++){
         int dr=direction[d][0], dc=direction[d][1];
@@ -163,66 +216,23 @@ int evaluate_position(int arr[6][7], int player) {
 }
 
 int evaluate_board(int arr[6][7], int botPlayer) {
-    int opponent=(botPlayer==1?2:1);
-    return evaluate_position(arr,botPlayer)-evaluate_position(arr,opponent);
+    int opponent = (botPlayer==1?2:1);
+    return evaluate_position(arr,botPlayer) - evaluate_position(arr,opponent);
 }
 
-/* Forward declaration */
-int minimax(int arr[6][7], int depth, int alpha, int beta,
-            int maximizingPlayer, int botPlayer,
-            int lastRow, int lastCol);
 
-/* Thread worker: receives pointer to ThreadTask */
-void* thread_worker(void *arg) {
-    ThreadTask *task = (ThreadTask*)arg;
-
-    // apply root move on this thread's board
-    int row = changefunction(task->arr, task->col, task->botPlayer);
-    if (row == -1) {
-        task->score = -100000000; // invalid move (shouldn't happen)
-        return NULL;
-    }
-
-    // After placing the move, it's opponent's turn -> maximizingPlayer = 0
-    task->score = minimax(task->arr, task->depth, -100000000, 100000000,
-                          0, task->botPlayer, row, task->col);
-
-    // no need to undo since this is a private copy
-    return NULL;
-}
-
-/* Thread-safe transposition table helpers (reader/writer lock around accesses) */
-bool tt_lookup(const char *boardKey, int depth, int *out_value) {
-    int idx = hashKey(boardKey);
-    bool found = false;
-    pthread_rwlock_rdlock(&tt_lock);
-    if (strcmp(transpositionTable[idx].key, boardKey) == 0 && transpositionTable[idx].depth >= depth) {
-        *out_value = transpositionTable[idx].value;
-        found = true;
-    }
-    pthread_rwlock_unlock(&tt_lock);
-    return found;
-}
-
-void tt_store(const char *boardKey, int depth, int value) {
-    int idx = hashKey(boardKey);
-    pthread_rwlock_wrlock(&tt_lock);
-    strcpy(transpositionTable[idx].key, boardKey);
-    transpositionTable[idx].value = value;
-    transpositionTable[idx].depth = depth;
-    pthread_rwlock_unlock(&tt_lock);
-}
-
-/* Minimax with alpha-beta and TT (locks only during TT lookup/store) */
 int minimax(int arr[6][7], int depth, int alpha, int beta,
             int maximizingPlayer, int botPlayer,
             int lastRow, int lastCol) {
 
-    char boardKey[43];
-    boardToString(arr, boardKey);
+    char boardKey[44];
+    boardToStringTurn(arr, maximizingPlayer, boardKey);
 
-    int cached;
-    if (tt_lookup(boardKey, depth, &cached)) return cached;
+    // Disable TT lookup at root depth to prevent root move poisoning
+    if (depth < ROOT_DEPTH) {
+        int cached;
+        if (tt_lookup(boardKey, depth, &cached)) return cached;
+    }
 
     int opponent = (botPlayer == 1 ? 2 : 1);
 
@@ -236,6 +246,7 @@ int minimax(int arr[6][7], int depth, int alpha, int beta,
 
     int full = 1;
     for (int c = 0; c < 7; c++) { if (arr[0][c] == 0) { full = 0; break; } }
+
     if (depth == 0 || full) {
         int val = evaluate_board(arr, botPlayer);
         tt_store(boardKey, depth, val);
@@ -246,7 +257,7 @@ int minimax(int arr[6][7], int depth, int alpha, int beta,
     int bestScore;
 
     if (maximizingPlayer) {
-        bestScore = -100000000;
+        bestScore = -INF;
         for (int i = 0; i < 7; i++) {
             int col = priority[i]; if (arr[0][col] != 0) continue;
             int row = changefunction(arr, col, botPlayer); if (row == -1) continue;
@@ -257,7 +268,7 @@ int minimax(int arr[6][7], int depth, int alpha, int beta,
             if (beta <= alpha) break;
         }
     } else {
-        bestScore = 100000000;
+        bestScore = INF;
         for (int i = 0; i < 7; i++) {
             int col = priority[i]; if (arr[0][col] != 0) continue;
             int row = changefunction(arr, col, opponent); if (row == -1) continue;
@@ -273,9 +284,29 @@ int minimax(int arr[6][7], int depth, int alpha, int beta,
     return bestScore;
 }
 
-/* Multithreaded botmove_hard: spawn one thread per legal root move (up to 7) */
-int botmove_hard(int arr[6][7], int search_depth) {
-    int botPlayer = 2;
+
+void* thread_worker(void *arg) {
+    ThreadTask *task = (ThreadTask*)arg;
+
+    int row = changefunction(task->arr, task->col, task->botPlayer);
+    if (row == -1) {
+        task->score = -INF;
+        return NULL;
+    }
+
+    // After root move, opponent plays => maximizingPlayer = 0
+    task->score = minimax(task->arr, task->depth, -INF, INF, 0,
+                          task->botPlayer, row, task->col);
+    return NULL;
+}
+
+int botmove_hard(int arr[6][7], int botPlayer, int search_depth) {
+    // Strong opening rule: early game ALWAYS take center if available
+    int pieces = countPieces(arr);
+    if (pieces <= 6 && arr[0][3] == 0) return 3;
+
+    ROOT_DEPTH = search_depth - 1;
+
     pthread_t threads[7];
     ThreadTask tasks[7];
     int priority[7] = {3,2,4,1,5,0,6};
@@ -284,30 +315,37 @@ int botmove_hard(int arr[6][7], int search_depth) {
     for (int i = 0; i < 7; i++) {
         int col = priority[i];
         if (arr[0][col] != 0) continue;
+
         memcpy(tasks[tcount].arr, arr, sizeof(tasks[tcount].arr));
         tasks[tcount].col = col;
         tasks[tcount].botPlayer = botPlayer;
-        tasks[tcount].score = -100000000;
-        tasks[tcount].depth = search_depth; // depth at root includes the root move
+        tasks[tcount].score = -INF;
+        tasks[tcount].depth = search_depth - 1;
+
         if (pthread_create(&threads[tcount], NULL, thread_worker, &tasks[tcount]) != 0) {
-            // fallback in case thread creation fails: compute synchronously
+            // fallback synchronous
             int row = changefunction(tasks[tcount].arr, col, botPlayer);
             if (row != -1) {
-                tasks[tcount].score = minimax(tasks[tcount].arr, tasks[tcount].depth, -100000000, 100000000, 0, botPlayer, row, col);
+                tasks[tcount].score = minimax(tasks[tcount].arr, tasks[tcount].depth,
+                                              -INF, INF, 0, botPlayer, row, col);
             } else {
-                tasks[tcount].score = -100000000;
+                tasks[tcount].score = -INF;
             }
         } else {
             tcount++;
         }
     }
 
+    // IMPORTANT: wait for threads
     for (int i = 0; i < tcount; i++) pthread_join(threads[i], NULL);
 
-    int bestScore = -100000000;
-    int bestCol = 3;
+    int bestScore = -INF;
+    int bestCol = tasks[0].col; // tcount >= 1
+
     for (int i = 0; i < tcount; i++) {
-        if (tasks[i].score > bestScore) {
+        if (tasks[i].score > bestScore ||
+            (tasks[i].score == bestScore &&
+             abs(tasks[i].col - 3) < abs(bestCol - 3))) {
             bestScore = tasks[i].score;
             bestCol = tasks[i].col;
         }
@@ -315,53 +353,76 @@ int botmove_hard(int arr[6][7], int search_depth) {
     return bestCol;
 }
 
-int main() {
-    // initialize empty TT keys
-    for (int i=0;i<TABLE_SIZE;i++) transpositionTable[i].key[0] = '\0', transpositionTable[i].depth = -1000000;
+/* ------------------ Main ------------------ */
 
-    int arr[6][7]={0};
-    int current=1, mode, difficulty=1;
+int main() {
+    for (int i = 0; i < TABLE_SIZE; i++) {
+        transpositionTable[i].key[0] = '\0';
+        transpositionTable[i].depth = -INF;
+        transpositionTable[i].value = 0;
+    }
+
+    int arr[6][7] = {0};
+    int current = 1, mode, difficulty = 1;
     srand((unsigned)time(NULL));
 
     printf("Choose mode:\n1. Player vs Player\n2. Player vs Bot\n");
     if (scanf("%d",&mode) != 1) return 0;
 
-    int humanPlayer=1, botPlayer=2;
-    if (mode==2){
+    int humanPlayer = 1, botPlayer = 2;
+    if (mode == 2) {
         printf("Choose bot difficulty:\n1. Easy\n2. Medium\n3. Hard\n");
         scanf("%d",&difficulty);
+
         printf("Do you want to play first or second?\n1. Play first (You = A)\n2. Play second (You = B)\n");
         int choice; scanf("%d",&choice);
-        if(choice==2){ humanPlayer=2; botPlayer=1; }
-        printf("\nYou are Player %c. Bot is Player %c.\n",
+
+        if (choice == 2) { humanPlayer = 2; botPlayer = 1; }
+
+        printf("\nYou are Player %c. Bot is Player %c.\n\n",
                (humanPlayer==1?'A':'B'), (botPlayer==1?'A':'B'));
     }
 
-    int search_depth = MAX_DEPTH; // change if you want deeper/shallower
+    int search_depth = MAX_DEPTH;
 
-    while(true){
+    while (true) {
         createboard(arr);
+
         int col;
-        if(current==humanPlayer || mode==1){
+        if (mode == 1 || current == humanPlayer) {
             printf("Player %c, ", current==1?'A':'B');
-            col=getColumnInput();
+            col = getColumnInput();
         } else {
-            if(difficulty==1) col=botmove_easy(arr);
-            else if(difficulty==2) col=botmove_medium(arr,botPlayer,humanPlayer);
-            else col=botmove_hard(arr, search_depth);
-            printf("Bot chooses column %d\n", col+1);
+            if (difficulty == 1) col = botmove_easy(arr);
+            else if (difficulty == 2) col = botmove_medium(arr, botPlayer, humanPlayer);
+            else col = botmove_hard(arr, botPlayer, search_depth);
+
+            printf("Bot chooses column %d\n\n", col + 1);
         }
-        if(col<0 || col>=7){ printf("Invalid column! Try again.\n"); continue; }
-        int row=changefunction(arr,col,current);
-        if(row==-1){ printf("Column full! Try again.\n"); continue; }
-        if(checkwin(arr,row,col)){
+
+        if (col < 0 || col >= 7) { printf("Invalid column! Try again.\n"); continue; }
+
+        int row = changefunction(arr, col, current);
+        if (row == -1) { printf("Column full! Try again.\n"); continue; }
+
+        if (checkwin(arr, row, col)) {
             createboard(arr);
-            if(mode==2 && current==botPlayer) printf("Bot wins!\n");
-            else if(mode==2 && current==humanPlayer) printf("You win!\n");
+            if (mode==2 && current==botPlayer) printf("Bot wins!\n");
+            else if (mode==2 && current==humanPlayer) printf("You win!\n");
             else printf("Player %c wins!\n", current==1?'A':'B');
             break;
         }
-        current=(current==1?2:1);
+
+        // draw check
+        int full = 1;
+        for (int c=0;c<7;c++) if (arr[0][c]==0) { full=0; break; }
+        if (full) {
+            createboard(arr);
+            printf("Draw!\n");
+            break;
+        }
+
+        current = (current==1 ? 2 : 1);
     }
 
     return 0;
